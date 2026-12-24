@@ -1,7 +1,11 @@
+const _storedOverride = typeof window !== 'undefined' ? localStorage.getItem('api_override_url') : null;
+const _isLocalOrPrivate = _storedOverride && /https?:\/\/(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/.test(_storedOverride);
+const _validOverride = _storedOverride && !_isLocalOrPrivate ? _storedOverride : null;
+
 export const BASE_URL =
-  (typeof window !== 'undefined' && (localStorage.getItem('api_override_url') || window.__API_URL__)) ||
+  (typeof window !== 'undefined' && (_validOverride || window.__API_URL__)) ||
   process.env.REACT_APP_API_URL ||
-  'http://192.168.29.174:5000';
+  'https://nbthub.navabharathtechnologies.com';
 export const TEAM_OFFICE_BASE_URL = '/api/etimeoffice';
 export const TEAM_OFFICE_AUTH_TOKEN = 'c3VwcG9ydDpzdXBwb3J0OnN1cHBvcnRAMTp0cnVl';
 
@@ -81,6 +85,8 @@ export const API_ENDPOINTS = {
   RESIGNATIONS_GET: `${BASE_URL}/api/admin/resignations`,
   RESIGNATION_UPDATE: (id) => `${BASE_URL}/api/admin/resignations/${id}/review`,
   RESIGNATION_REQUEST: `${BASE_URL}/api/resignations`,
+  WITHDRAW_RESIGNATION: (id) => `${BASE_URL}/api/resignations/withdraw/${String(id || '').split(':')[0].trim()}`,
+  REVOKE_RESIGNATION: (id) => `${BASE_URL}/api/resignations/revoke/${String(id || '').split(':')[0].trim()}`,
   EXIT_FORMALITIES: `${BASE_URL}/api/exit-formalities`,
   SERVICE_CERTIFICATE_REQUEST: `${BASE_URL}/api/service-certificates`,
   PAYSLIPS_GET: `${BASE_URL}/api/payslips`,

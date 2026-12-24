@@ -4,6 +4,7 @@ import AppHeader from './AppHeader';
 import AppFooter from './AppFooter';
 import { useAuth } from '../../context/AuthContext';
 import { API_ENDPOINTS, BASE_URL } from '../../config';
+import { parseIstDbTimestamp, formatIstDateTime } from '../../utils/resignationTimestamp';
 import logo from '../../assets/logo.png';
 import {
     ArrowLeft, Send, LogOut,
@@ -34,6 +35,22 @@ const cleanResignationId = (id) => {
         return Number(s) || s;
     }
     return s;
+};
+
+const requiresTlApproval = (req) => {
+    if (!req) return true;
+    if (req.requires_tl_approval === false) return false;
+    if (req.requires_tl_approval === true) return true;
+    const roleCompact = String(req.employee_role || req.role || '').toLowerCase().trim().replace(/\s+/g, '');
+    const desigCompact = String(req.designation || '').toLowerCase().trim().replace(/\s+/g, '');
+    const isTlRole = (c) => {
+        if (!c || c.includes('junior') || c.includes('intern')) return false;
+        return (
+            c === 'teamleader' || c === 'tl' || c.includes('teamlead') ||
+            c.includes('leadengineer') || c.includes('leadsoftwareengineer')
+        );
+    };
+    return !(isTlRole(roleCompact) || isTlRole(desigCompact));
 };
 
 const parseDateToISO = (dateStr) => {
@@ -82,6 +99,10 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
     // Modal state
     const [selectedRequest, setSelectedRequest] = useState(null);
     const [updating, setUpdating] = useState(false);
+    const [showWithdrawModal, setShowWithdrawModal] = useState(false);
+    const [withdrawData, setWithdrawData] = useState({ id: '', reason: '' });
+    const [showRevokeModal, setShowRevokeModal] = useState(false);
+    const [revokeData, setRevokeData] = useState({ id: '', reason: '' });
 
     // Own resignation states
     const [myHistory, setMyHistory] = useState([]);
@@ -147,7 +168,7 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
             setFeedbackFilled(false);
             return;
         }
-        const activeRes = resignationList.find(r => (r.status || '').toUpperCase() !== 'REVOKED') || resignationList[0];
+        const activeRes = resignationList.find(r => !['REVOKED', 'WITHDRAWN'].includes((r.overall_status || r.status || '').toUpperCase())) || resignationList[0];
         if (!activeRes) return;
 
         const cleanEmployeeId = (id) => {
@@ -268,24 +289,18 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
     const isActionsDisabled = (() => {
         if (!selectedRequest) return false;
 
-        const designation = String(selectedRequest.designation || '').toLowerCase();
-        const role = String(selectedRequest.role || selectedRequest.employee_role || '').toLowerCase();
+        const overallSt = String(selectedRequest.overall_status || selectedRequest.status || '').toLowerCase();
+        if (overallSt === 'approved' || overallSt === 'revoked' || overallSt === 'withdrawn') return true;
 
-        const isExcluded =
-            designation.includes('tl') || designation.includes('team lead') || designation.includes('teamleader') || designation.includes('lead') ||
-            role.includes('tl') || role.includes('team lead') || role.includes('teamleader') || role.includes('lead') ||
-            designation.includes('pm') || designation.includes('project manager') || designation.includes('project lead') ||
-            role.includes('pm') || role.includes('project manager') || role.includes('project lead') ||
-            designation.includes('hr') || designation.includes('human resource') ||
-            role.includes('hr') || role.includes('human resource');
-
-        if (isExcluded) {
+        if (!requiresTlApproval(selectedRequest)) {
             return false;
         }
 
-        // Always require TL review for regular employees before enabling actions
-        const hasTlReviewed = !!(selectedRequest.reviewed_by_tl || selectedRequest.reporting_manager_remark);
-        return !hasTlReviewed;
+        const tlStatus = String(selectedRequest.tl_status || 'Pending').trim().toLowerCase();
+        if (tlStatus === 'rejected') return true;
+
+        // Require TL approval before PM approves/rejects regular employees
+        return tlStatus !== 'approved';
     })();
 
     const [noticePeriodCard, setNoticePeriodCard] = useState(false);
@@ -306,14 +321,44 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
         if (!user?.token) return;
         try {
             setLoading(true);
-            const [res, usersRes] = await Promise.all([
+            const teamEndpoint = API_ENDPOINTS.TEAM_RESIGNATIONS || `${BASE_URL}/api/resignations/team`;
+            const [res, usersRes, teamRes] = await Promise.all([
                 fetch(API_ENDPOINTS.RESIGNATIONS_GET, { headers: { 'Authorization': `Bearer ${user.token}` } }),
-                fetch(API_ENDPOINTS.USERS, { headers: { 'Authorization': `Bearer ${user.token}` } })
+                fetch(API_ENDPOINTS.USERS, { headers: { 'Authorization': `Bearer ${user.token}` } }),
+                fetch(teamEndpoint, { headers: { 'Authorization': `Bearer ${user.token}` } }).catch(() => null)
             ]);
+
+            let teamHierarchyByResId = {};
+            let teamHierarchyByEmpId = {};
+            if (teamRes && teamRes.ok) {
+                try {
+                    const teamRaw = await teamRes.json();
+                    const teamList = Array.isArray(teamRaw) ? teamRaw : (teamRaw.resignations || teamRaw.data || teamRaw.requests || []);
+                    teamList.forEach(tr => {
+                        const rmVal = cleanEmployeeId(tr.reporting_manager_id ?? tr.reportingManagerId ?? tr.manager_id ?? '');
+                        const rmPmVal = cleanEmployeeId(tr.reporting_manager_pm_id ?? tr.reportingManagerPmId ?? '');
+                        const meta = {
+                            reporting_manager_id: rmVal !== '' ? String(rmVal).trim() : null,
+                            reporting_manager_pm_id: rmPmVal !== '' ? String(rmPmVal).trim() : null
+                        };
+                        const tResKey = cleanResignationId(tr.id);
+                        if (tResKey !== '' && tResKey !== null && tResKey !== undefined) {
+                            teamHierarchyByResId[String(tResKey)] = meta;
+                        }
+                        const tEmpKey = String(cleanEmployeeId(tr.employee_id || tr.user_id || tr.userId || '')).trim();
+                        if (tEmpKey && !teamHierarchyByEmpId[tEmpKey]) {
+                            teamHierarchyByEmpId[tEmpKey] = meta;
+                        }
+                    });
+                } catch (e) {
+                    console.warn("Team hierarchy metadata parse failed:", e);
+                }
+            }
 
             let usersMap = {};
             let usersRoleMap = {};
             let usersDesignationMap = {};
+            let usersManagerMap = {};
             let defaultHrName = 'HR Team';
             let defaultPmName = 'Project Manager';
             if (usersRes.ok) {
@@ -323,6 +368,11 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                         usersMap[u.id || u.employee_id] = u.name || u.username;
                         usersRoleMap[u.id || u.employee_id] = u.role || '';
                         usersDesignationMap[u.id || u.employee_id] = u.designation || '';
+                        const uidKey = String(cleanEmployeeId(u.id || u.employee_id || '')).trim();
+                        const rmVal = cleanEmployeeId(u.reporting_manager_id ?? u.reportingManagerId ?? u.manager_id ?? u.managerId ?? '');
+                        if (uidKey && rmVal !== '') {
+                            usersManagerMap[uidKey] = String(rmVal).trim();
+                        }
                     });
 
                     let hrUser = usersData.find(u => (u.role || '').toLowerCase() === 'hr' || (u.designation || '').toLowerCase() === 'hr');
@@ -360,12 +410,37 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                         String(f.resignation_id) === String(req.id) || 
                         String(f.employee_id) === String(req.employee_id)
                     );
+                    const reqResKey = cleanResignationId(req.id);
+                    const reqEmpKey = String(cleanEmployeeId(req.employee_id || req.user_id || req.userId || '')).trim();
+                    const teamHierarchy =
+                        (reqResKey !== '' && reqResKey !== null && reqResKey !== undefined && teamHierarchyByResId[String(reqResKey)]) ||
+                        (reqEmpKey && teamHierarchyByEmpId[reqEmpKey]) ||
+                        null;
+                    const empRmVal = cleanEmployeeId(
+                        req.reporting_manager_id ??
+                        req.reportingManagerId ??
+                        req.manager_id ??
+                        req.managerId ??
+                        teamHierarchy?.reporting_manager_id ??
+                        (reqEmpKey ? usersManagerMap[reqEmpKey] : '') ??
+                        ''
+                    );
+                    const empRmKey = empRmVal !== '' ? String(empRmVal).trim() : '';
+                    const rmPmVal = cleanEmployeeId(
+                        req.reporting_manager_pm_id ??
+                        teamHierarchy?.reporting_manager_pm_id ??
+                        (empRmKey ? usersManagerMap[empRmKey] : '') ??
+                        ''
+                    );
+                    const rmPmKey = rmPmVal !== '' ? String(rmPmVal).trim() : '';
                     return {
                         ...req,
                         hr_name: usersMap[req.hr_id] || req.hr_name || defaultHrName,
                         pm_name: usersMap[req.pm_id] || usersMap[req.project_manager_id] || req.pm_name || req.project_manager_name || defaultPmName,
                         role: usersRoleMap[req.employee_id] || usersRoleMap[req.user_id] || usersRoleMap[req.userId] || req.role || '',
                         designation: usersDesignationMap[req.employee_id] || usersDesignationMap[req.user_id] || usersDesignationMap[req.userId] || req.designation || '',
+                        reporting_manager_id: empRmKey || null,
+                        reporting_manager_pm_id: rmPmKey || null,
                         feedback_submitted: !!fb,
                         feedback_data: fb || null
                     };
@@ -440,16 +515,17 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
 
     const handleReviewSubmit = async (status, extraPayload = {}) => {
         if (!selectedRequest || !user?.token) return;
+        const pmCurrent = String(selectedRequest.pm_status || 'Pending').trim().toLowerCase();
+        const overallCurrent = String(selectedRequest.overall_status || selectedRequest.status || '').trim().toLowerCase();
+        if (overallCurrent === 'approved' || overallCurrent === 'revoked' || overallCurrent === 'withdrawn' || (status === 'Approved' && pmCurrent === 'approved')) {
+            return;
+        }
 
         try {
             setUpdating(true);
 
-            const r = String(user?.role || user?.designation || '').toLowerCase();
-            const isHR = r.includes('hr') || r.includes('human resource');
-            const isPM = r.includes('pm') || r.includes('project manager') || r.includes('ceo') || r.includes('admin') || r.includes('manager');
-
             const payload = {
-                status: status,
+                pm_status: status,
                 project_manager_remark: `Updated to ${status} by Project Manager`,
                 ...extraPayload
             };
@@ -459,9 +535,6 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
             } else if (selectedRequest && selectedRequest.notice_period_applicable) {
                 payload.notice_period_applicable = selectedRequest.notice_period_applicable;
             }
-
-            if (isHR) payload.hr_status = status;
-            if (isPM) payload.pm_status = status;
 
             const res = await fetch(API_ENDPOINTS.RESIGNATION_UPDATE(selectedRequest.id), {
                 method: 'PUT',
@@ -473,42 +546,15 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
             });
 
             if (res.ok) {
-                // Send notification to the employee
-                let notifTitle = 'Resignation Update';
-                let notifMessage = 'Your resignation is in waiting';
-                if (status === 'Approved') {
-                    notifTitle = 'Resignation Approved';
-                    notifMessage = 'Your resignation is approved';
-                } else if (status === 'Rejected') {
-                    notifTitle = 'Resignation Rejected';
-                    notifMessage = 'Your resignation is rejected';
-                }
-
-                try {
-                    await fetch(API_ENDPOINTS.ALERTS || `${BASE_URL}/api/notifications`, {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'Authorization': `Bearer ${user.token}`
-                        },
-                        body: JSON.stringify({
-                            target_user_id: selectedRequest.employee_id || selectedRequest.user_id,
-                            title: notifTitle,
-                            message: notifMessage,
-                            type: 'RESIGNATION'
-                        })
-                    });
-                } catch (notifErr) {
-                    console.error("Failed to send resignation notification", notifErr);
-                }
-
                 setSelectedRequest(null);
                 fetchTeamRequests();
             } else {
-                setAlertModal({ message: 'Update failed. Please try again.', type: 'error' });
+                const errData = await res.json().catch(() => ({}));
+                setAlertModal({ message: errData.error || 'Update failed. Please try again.', type: 'error' });
             }
         } catch (error) {
             console.error('Update Resignation Error:', error);
+            setAlertModal({ message: 'Network error while updating resignation.', type: 'error' });
         } finally {
             setUpdating(false);
         }
@@ -550,10 +596,84 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
         { id: 'history', label: 'History of Resignations', icon: <Clock size={16} /> }
     ];
 
+    const handleWithdrawOwn = async () => {
+        const cleanReason = String(withdrawData.reason || '').trim();
+        if (!cleanReason) {
+            setAlertModal({ message: 'Please provide a reason for withdrawal.', type: 'error' });
+            return;
+        }
+        try {
+            setUpdating(true);
+            const endpoint = API_ENDPOINTS.WITHDRAW_RESIGNATION
+                ? API_ENDPOINTS.WITHDRAW_RESIGNATION(withdrawData.id)
+                : `${BASE_URL}/api/resignations/withdraw/${String(withdrawData.id || '').split(':')[0].trim()}`;
+            const res = await fetch(endpoint, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${user.token}`
+                },
+                body: JSON.stringify({ reason: cleanReason, withdrawReason: cleanReason })
+            });
+            if (res.ok) {
+                setShowWithdrawModal(false);
+                setWithdrawData({ id: '', reason: '' });
+                fetchMyResignations();
+                setAlertModal({ message: 'Resignation withdrawn successfully.', type: 'success' });
+            } else {
+                const errData = await res.json().catch(() => ({}));
+                setAlertModal({ message: errData.error || 'Unable to withdraw resignation.', type: 'error' });
+            }
+        } catch (error) {
+            console.error('Withdraw Resignation Error:', error);
+            setAlertModal({ message: 'Network error while withdrawing resignation.', type: 'error' });
+        } finally {
+            setUpdating(false);
+        }
+    };
+
+    const handleRevokeRequest = async () => {
+        const cleanReason = String(revokeData.reason || '').trim();
+        if (!cleanReason) {
+            setAlertModal({ message: 'Please provide a reason for revoking.', type: 'error' });
+            return;
+        }
+        try {
+            setUpdating(true);
+            const endpoint = API_ENDPOINTS.REVOKE_RESIGNATION
+                ? API_ENDPOINTS.REVOKE_RESIGNATION(revokeData.id)
+                : `${BASE_URL}/api/resignations/revoke/${String(revokeData.id || '').split(':')[0].trim()}`;
+            const res = await fetch(endpoint, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${user.token}`
+                },
+                body: JSON.stringify({ reason: cleanReason, revokeReason: cleanReason })
+            });
+            if (res.ok) {
+                setShowRevokeModal(false);
+                setRevokeData({ id: '', reason: '' });
+                setSelectedRequest(null);
+                fetchTeamRequests();
+                setAlertModal({ message: 'Resignation revoked successfully.', type: 'success' });
+            } else {
+                const errData = await res.json().catch(() => ({}));
+                setAlertModal({ message: errData.error || 'Unable to revoke resignation.', type: 'error' });
+            }
+        } catch (error) {
+            console.error('Revoke Resignation Error:', error);
+            setAlertModal({ message: 'Network error while revoking resignation.', type: 'error' });
+        } finally {
+            setUpdating(false);
+        }
+    };
+
     const getStatusStyle = (status) => {
         const s = (status || '').toUpperCase();
         if (s === 'APPROVED') return { bg: '#f0fdf4', text: '#16a34a' };
         if (s === 'REJECTED') return { bg: '#fef2f2', text: '#dc2626' };
+        if (s === 'REVOKED' || s === 'WITHDRAWN') return { bg: '#f1f5f9', text: '#64748b' };
         return { bg: '#fffbeb', text: '#d97706' };
     };
 
@@ -847,7 +967,55 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                 </main>
                 <AppFooter />
 
-                {alertModal && (
+                {showWithdrawModal && (
+                <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.5)', backdropFilter: 'blur(6px)', zIndex: 3000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+                    <motion.div initial={{ scale: 0.94, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ backgroundColor: 'white', borderRadius: '24px', padding: '32px', maxWidth: '440px', width: '100%', boxShadow: '0 25px 50px rgba(0,0,0,0.25)' }}>
+                        <h3 style={{ fontSize: '19px', fontWeight: '900', color: '#0f172a', margin: '0 0 8px' }}>Withdraw Resignation</h3>
+                        <p style={{ fontSize: '13px', color: '#64748b', fontWeight: '600', margin: '0 0 18px', lineHeight: '1.5' }}>
+                            Withdrawing cancels your pending resignation request.
+                        </p>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '900', color: '#64748b', textTransform: 'uppercase', marginBottom: '8px' }}>Reason for Withdrawal *</label>
+                        <textarea
+                            value={withdrawData.reason}
+                            onChange={e => setWithdrawData({ ...withdrawData, reason: e.target.value })}
+                            placeholder="Enter reason for withdrawing your resignation..."
+                            style={{ width: '100%', minHeight: '95px', padding: '12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '13px', fontWeight: '600', boxSizing: 'border-box', marginBottom: '20px', resize: 'none', outline: 'none' }}
+                        />
+                        <div style={{ display: 'flex', gap: '12px' }}>
+                            <button type="button" onClick={() => setShowWithdrawModal(false)} disabled={updating} style={{ flex: 1, padding: '12px', borderRadius: '12px', border: 'none', background: '#f1f5f9', color: '#64748b', fontWeight: '800', cursor: 'pointer' }}>Cancel</button>
+                            <button type="button" onClick={handleWithdrawOwn} disabled={updating || !withdrawData.reason.trim()} style={{ flex: 1.5, padding: '12px', borderRadius: '12px', border: 'none', background: '#dc2626', color: 'white', fontWeight: '800', cursor: (updating || !withdrawData.reason.trim()) ? 'not-allowed' : 'pointer', opacity: (updating || !withdrawData.reason.trim()) ? 0.6 : 1 }}>
+                                {updating ? 'Withdrawing...' : 'Confirm Withdraw'}
+                            </button>
+                        </div>
+                    </motion.div>
+                </div>
+            )}
+
+            {showRevokeModal && (
+                <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.5)', backdropFilter: 'blur(6px)', zIndex: 3000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+                    <motion.div initial={{ scale: 0.94, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ backgroundColor: 'white', borderRadius: '24px', padding: '32px', maxWidth: '440px', width: '100%', boxShadow: '0 25px 50px rgba(0,0,0,0.25)' }}>
+                        <h3 style={{ fontSize: '19px', fontWeight: '900', color: '#0f172a', margin: '0 0 8px' }}>Revoke Resignation</h3>
+                        <p style={{ fontSize: '13px', color: '#64748b', fontWeight: '600', margin: '0 0 18px', lineHeight: '1.5' }}>
+                            Revoking cancels this pending resignation request as Project Manager and preserves audit history.
+                        </p>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '900', color: '#64748b', textTransform: 'uppercase', marginBottom: '8px' }}>Reason for Revoking *</label>
+                        <textarea
+                            value={revokeData.reason}
+                            onChange={e => setRevokeData({ ...revokeData, reason: e.target.value })}
+                            placeholder="Enter reason for revoking this resignation..."
+                            style={{ width: '100%', minHeight: '95px', padding: '12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '13px', fontWeight: '600', boxSizing: 'border-box', marginBottom: '20px', resize: 'none', outline: 'none' }}
+                        />
+                        <div style={{ display: 'flex', gap: '12px' }}>
+                            <button type="button" onClick={() => setShowRevokeModal(false)} disabled={updating} style={{ flex: 1, padding: '12px', borderRadius: '12px', border: 'none', background: '#f1f5f9', color: '#64748b', fontWeight: '800', cursor: 'pointer' }}>Cancel</button>
+                            <button type="button" onClick={handleRevokeRequest} disabled={updating || !revokeData.reason.trim()} style={{ flex: 1.5, padding: '12px', borderRadius: '12px', border: 'none', background: '#0f172a', color: 'white', fontWeight: '800', cursor: (updating || !revokeData.reason.trim()) ? 'not-allowed' : 'pointer', opacity: (updating || !revokeData.reason.trim()) ? 0.6 : 1 }}>
+                                {updating ? 'Revoking...' : 'Confirm Revoke'}
+                            </button>
+                        </div>
+                    </motion.div>
+                </div>
+            )}
+
+            {alertModal && (
                     <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.4)', backdropFilter: 'blur(8px)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
                         <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ backgroundColor: 'white', borderRadius: '30px', padding: '40px', maxWidth: '400px', width: '100%', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)' }}>
                             {alertModal.type === 'success' ? (
@@ -886,7 +1054,7 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
     }
 
     if (showFeedbackForm) {
-        const activeRes = myHistory.find(r => (r.status || '').toUpperCase() !== 'REVOKED') || myHistory[0];
+        const activeRes = myHistory.find(r => !['REVOKED', 'WITHDRAWN'].includes((r.overall_status || r.status || '').toUpperCase())) || myHistory[0];
         const uid = sanitizeId(user?.id || user?.employee_id || user?.empId || user?.userId);
         return (
             <div style={{ minHeight: '100vh', backgroundColor: '#eaeff2', display: 'flex', flexDirection: 'column', fontFamily: "'Outfit', sans-serif" }}>
@@ -1167,7 +1335,55 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                 </main>
                 <AppFooter />
 
-                {alertModal && (
+                {showWithdrawModal && (
+                <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.5)', backdropFilter: 'blur(6px)', zIndex: 3000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+                    <motion.div initial={{ scale: 0.94, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ backgroundColor: 'white', borderRadius: '24px', padding: '32px', maxWidth: '440px', width: '100%', boxShadow: '0 25px 50px rgba(0,0,0,0.25)' }}>
+                        <h3 style={{ fontSize: '19px', fontWeight: '900', color: '#0f172a', margin: '0 0 8px' }}>Withdraw Resignation</h3>
+                        <p style={{ fontSize: '13px', color: '#64748b', fontWeight: '600', margin: '0 0 18px', lineHeight: '1.5' }}>
+                            Withdrawing cancels your pending resignation request.
+                        </p>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '900', color: '#64748b', textTransform: 'uppercase', marginBottom: '8px' }}>Reason for Withdrawal *</label>
+                        <textarea
+                            value={withdrawData.reason}
+                            onChange={e => setWithdrawData({ ...withdrawData, reason: e.target.value })}
+                            placeholder="Enter reason for withdrawing your resignation..."
+                            style={{ width: '100%', minHeight: '95px', padding: '12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '13px', fontWeight: '600', boxSizing: 'border-box', marginBottom: '20px', resize: 'none', outline: 'none' }}
+                        />
+                        <div style={{ display: 'flex', gap: '12px' }}>
+                            <button type="button" onClick={() => setShowWithdrawModal(false)} disabled={updating} style={{ flex: 1, padding: '12px', borderRadius: '12px', border: 'none', background: '#f1f5f9', color: '#64748b', fontWeight: '800', cursor: 'pointer' }}>Cancel</button>
+                            <button type="button" onClick={handleWithdrawOwn} disabled={updating || !withdrawData.reason.trim()} style={{ flex: 1.5, padding: '12px', borderRadius: '12px', border: 'none', background: '#dc2626', color: 'white', fontWeight: '800', cursor: (updating || !withdrawData.reason.trim()) ? 'not-allowed' : 'pointer', opacity: (updating || !withdrawData.reason.trim()) ? 0.6 : 1 }}>
+                                {updating ? 'Withdrawing...' : 'Confirm Withdraw'}
+                            </button>
+                        </div>
+                    </motion.div>
+                </div>
+            )}
+
+            {showRevokeModal && (
+                <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.5)', backdropFilter: 'blur(6px)', zIndex: 3000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+                    <motion.div initial={{ scale: 0.94, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ backgroundColor: 'white', borderRadius: '24px', padding: '32px', maxWidth: '440px', width: '100%', boxShadow: '0 25px 50px rgba(0,0,0,0.25)' }}>
+                        <h3 style={{ fontSize: '19px', fontWeight: '900', color: '#0f172a', margin: '0 0 8px' }}>Revoke Resignation</h3>
+                        <p style={{ fontSize: '13px', color: '#64748b', fontWeight: '600', margin: '0 0 18px', lineHeight: '1.5' }}>
+                            Revoking cancels this pending resignation request as Project Manager and preserves audit history.
+                        </p>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '900', color: '#64748b', textTransform: 'uppercase', marginBottom: '8px' }}>Reason for Revoking *</label>
+                        <textarea
+                            value={revokeData.reason}
+                            onChange={e => setRevokeData({ ...revokeData, reason: e.target.value })}
+                            placeholder="Enter reason for revoking this resignation..."
+                            style={{ width: '100%', minHeight: '95px', padding: '12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '13px', fontWeight: '600', boxSizing: 'border-box', marginBottom: '20px', resize: 'none', outline: 'none' }}
+                        />
+                        <div style={{ display: 'flex', gap: '12px' }}>
+                            <button type="button" onClick={() => setShowRevokeModal(false)} disabled={updating} style={{ flex: 1, padding: '12px', borderRadius: '12px', border: 'none', background: '#f1f5f9', color: '#64748b', fontWeight: '800', cursor: 'pointer' }}>Cancel</button>
+                            <button type="button" onClick={handleRevokeRequest} disabled={updating || !revokeData.reason.trim()} style={{ flex: 1.5, padding: '12px', borderRadius: '12px', border: 'none', background: '#0f172a', color: 'white', fontWeight: '800', cursor: (updating || !revokeData.reason.trim()) ? 'not-allowed' : 'pointer', opacity: (updating || !revokeData.reason.trim()) ? 0.6 : 1 }}>
+                                {updating ? 'Revoking...' : 'Confirm Revoke'}
+                            </button>
+                        </div>
+                    </motion.div>
+                </div>
+            )}
+
+            {alertModal && (
                     <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.4)', backdropFilter: 'blur(8px)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
                         <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ backgroundColor: 'white', borderRadius: '30px', padding: '40px', maxWidth: '400px', width: '100%', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)' }}>
                             {alertModal.type === 'success' ? (
@@ -1226,23 +1442,61 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                     <div className="animate-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
                         {/* Own resignation alerts / exit completed banners */}
                         {(() => {
-                            const activeRes = myHistory.find(r => (r.status || '').toUpperCase() !== 'REVOKED') || myHistory[0];
+                            const activeRes = myHistory.find(r => !['REVOKED', 'WITHDRAWN'].includes((r.overall_status || r.status || '').toUpperCase())) || myHistory[0];
                             if (!activeRes) return null;
+                            const ownStatusUp = (activeRes.overall_status || activeRes.status || '').toUpperCase();
                             return (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-                                    {(activeRes.status || '').toUpperCase() === 'PENDING' && (
-                                        <div style={{ padding: '18px 24px', backgroundColor: '#fffbeb', border: '1.5px solid #fde68a', borderRadius: '20px', display: 'flex', alignItems: 'center', gap: '15px', color: '#b45309' }}>
-                                            <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#fef3c7', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-                                                <AlertCircle size={22} color="#d97706" />
+                                    {(ownStatusUp === 'WITHDRAWN' || ownStatusUp === 'REVOKED') && (
+                                        <div style={{ padding: '18px 24px', backgroundColor: '#f8fafc', border: '1.5px solid #cbd5e1', borderRadius: '20px', display: 'flex', alignItems: 'flex-start', gap: '15px', color: '#334155' }}>
+                                            <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                                                <AlertCircle size={22} color="#475569" />
                                             </div>
                                             <div>
-                                                <div style={{ fontSize: '15px', fontWeight: '900', marginBottom: '2px' }}>Resignation Waiting</div>
-                                                <div style={{ fontSize: '13px', fontWeight: '600', color: '#b4530995' }}>Your resignation is in waiting</div>
+                                                <div style={{ fontSize: '15px', fontWeight: '900', marginBottom: '2px', color: '#0f172a' }}>
+                                                    {ownStatusUp === 'WITHDRAWN' ? 'Resignation Withdrawn' : 'Resignation Revoked'}
+                                                </div>
+                                                <div style={{ fontSize: '13px', fontWeight: '600', color: '#475569' }}>
+                                                    {ownStatusUp === 'WITHDRAWN'
+                                                        ? 'You withdrew this resignation request.'
+                                                        : `This resignation request was revoked${activeRes.cancelled_by_role ? ` by ${activeRes.cancelled_by_role}` : ''}${activeRes.cancelled_by_name ? ` (${activeRes.cancelled_by_name})` : ''}.`}
+                                                </div>
+                                                {activeRes.cancellation_reason && (
+                                                    <div style={{ fontSize: '12px', fontWeight: '700', color: '#334155', marginTop: '4px' }}>Reason: "{activeRes.cancellation_reason}"</div>
+                                                )}
+                                                {(activeRes.cancelled_at || activeRes.updated_at) && (
+                                                    <div style={{ fontSize: '11px', fontWeight: '700', color: '#64748b', marginTop: '4px' }}>
+                                                        {formatIstDateTime(parseIstDbTimestamp(activeRes.cancelled_at || activeRes.updated_at)).formatted || ''}
+                                                    </div>
+                                                )}
                                             </div>
                                         </div>
                                     )}
 
-                                    {(activeRes.status || '').toUpperCase() === 'REJECTED' && (
+                                    {ownStatusUp === 'PENDING' && (
+                                        <div style={{ padding: '18px 24px', backgroundColor: '#fffbeb', border: '1.5px solid #fde68a', borderRadius: '20px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '15px', color: '#b45309' }}>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '15px' }}>
+                                                <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#fef3c7', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                                                    <AlertCircle size={22} color="#d97706" />
+                                                </div>
+                                                <div>
+                                                    <div style={{ fontSize: '15px', fontWeight: '900', marginBottom: '2px' }}>Resignation Waiting</div>
+                                                    <div style={{ fontSize: '13px', fontWeight: '600', color: '#b4530995' }}>Your resignation is in waiting</div>
+                                                </div>
+                                            </div>
+                                            {activeRes.id && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => { setWithdrawData({ id: activeRes.id, reason: '' }); setShowWithdrawModal(true); }}
+                                                    style={{ padding: '9px 16px', borderRadius: '12px', background: 'white', border: '1.5px solid #dc2626', color: '#dc2626', fontSize: '12px', fontWeight: '800', cursor: 'pointer' }}
+                                                >
+                                                    Withdraw Resignation
+                                                </button>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    {ownStatusUp === 'REJECTED' && (
                                         <div style={{ padding: '18px 24px', backgroundColor: '#fef2f2', border: '1.5px solid #fecaca', borderRadius: '20px', display: 'flex', alignItems: 'center', gap: '15px', color: '#b91c1c' }}>
                                             <div style={{ width: '40px', height: '40px', borderRadius: '50%', backgroundColor: '#fee2e2', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                                                 <X size={22} color="#dc2626" />
@@ -1254,7 +1508,7 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                                         </div>
                                     )}
 
-                                    {(activeRes.status || '').toUpperCase() === 'APPROVED' && (
+                                    {ownStatusUp === 'APPROVED' && (
                                         <>
                                             {!exitCompleted ? (
                                                 <div style={{ padding: '18px 24px', backgroundColor: '#f0fdf4', border: '1.5px solid #bbf7d0', borderRadius: '20px', display: 'flex', alignItems: 'center', gap: '15px', color: '#15803d' }}>
@@ -1397,11 +1651,13 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                         ) : (
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '24px' }}>
                                 {requests.map((req, i) => {
-                                    const style = getStatusStyle(req.status);
+                                    const stUpCard = String(req.overall_status || req.status || '').toUpperCase();
+                                    const style = getStatusStyle(stUpCard);
                                     let borderColor = '#f1f5f9';
-                                    if (req.status === 'Approved') borderColor = '#22c55e';
-                                    else if (req.status === 'Pending') borderColor = '#f59e0b';
-                                    else if (req.status === 'Rejected') borderColor = '#ef4444';
+                                    if (stUpCard === 'APPROVED') borderColor = '#22c55e';
+                                    else if (stUpCard === 'PENDING') borderColor = '#f59e0b';
+                                    else if (stUpCard === 'REJECTED') borderColor = '#ef4444';
+                                    else if (stUpCard === 'REVOKED' || stUpCard === 'WITHDRAWN') borderColor = '#94a3b8';
 
                                     return (
                                         <div
@@ -1430,12 +1686,24 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                                                 </div>
                                             </div>
 
-                                            <div style={{ marginBottom: '24px' }}>
+                                            <div style={{ marginBottom: '16px' }}>
                                                 <div style={{ fontSize: '15px', fontWeight: '900', color: '#0f172a', marginBottom: '4px' }}>
                                                     {req.employee_name || 'Unknown Employee'}
                                                 </div>
-                                                <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '700' }}>
+                                                <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '700', marginBottom: '8px' }}>
                                                     ID: {req.employee_id || 'N/A'}
+                                                </div>
+                                                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                                    {[['TL', requiresTlApproval(req) ? (req.tl_status || 'Pending') : 'Not Required'], ['PM', req.pm_status || 'Pending'], ['HR', req.hr_status || 'Pending']].map(([lbl, val]) => {
+                                                        const vLow = String(val || 'Pending').toLowerCase();
+                                                        const color = vLow === 'approved' ? '#16a34a' : vLow === 'rejected' ? '#dc2626' : vLow === 'not required' ? '#475569' : '#d97706';
+                                                        const bg = vLow === 'approved' ? '#f0fdf4' : vLow === 'rejected' ? '#fef2f2' : vLow === 'not required' ? '#f1f5f9' : '#fffbeb';
+                                                        return (
+                                                            <span key={lbl} style={{ padding: '2px 7px', borderRadius: '6px', background: bg, color, fontSize: '10px', fontWeight: '800' }}>
+                                                                {lbl}: {val}
+                                                            </span>
+                                                        );
+                                                    })}
                                                 </div>
                                             </div>
 
@@ -1451,7 +1719,11 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
 
                                             {/* Exit Formalities Button */}
                                             {(() => {
-                                                const isApproved = (req.status || '').toUpperCase() === 'APPROVED' || (req.pm_status || '').toUpperCase() === 'APPROVED';
+                                                const needsTl = requiresTlApproval(req);
+                                                const isApproved =
+                                                    (!needsTl || String(req.tl_status || '').toUpperCase() === 'APPROVED') &&
+                                                    String(req.pm_status || '').toUpperCase() === 'APPROVED' &&
+                                                    String(req.hr_status || '').toUpperCase() === 'APPROVED';
                                                 let isEnabled = false;
 
                                                 if (isApproved) {
@@ -1642,37 +1914,67 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                                     </p>
 
                                     {/* Official Verification */}
+                                    {(() => {
+                                        const needsTl = requiresTlApproval(selectedRequest);
+                                        const stages = [
+                                            { title: 'TL APPROVAL', name: needsTl ? (selectedRequest.tl_approved_by_name || 'Team Leader') : 'Not Required', status: needsTl ? (selectedRequest.tl_status || 'Pending') : 'Not Required', at: needsTl ? selectedRequest.tl_approved_at : null },
+                                            { title: 'PM APPROVAL', name: selectedRequest.pm_approved_by_name || selectedRequest.pm_name || 'Project Manager', status: selectedRequest.pm_status || 'Pending', at: selectedRequest.pm_approved_at },
+                                            { title: 'HR APPROVAL', name: selectedRequest.hr_approved_by_name || selectedRequest.hr_name || 'HR', status: selectedRequest.hr_status || 'Pending', at: selectedRequest.hr_approved_at }
+                                        ];
+                                        return (
                                     <div style={{ marginTop: '30px', paddingTop: '20px', paddingBottom: '20px', borderTop: '1px dashed #cbd5e1', borderBottom: '1px dashed #cbd5e1' }}>
-                                        <div style={{ fontSize: '11px', fontWeight: '900', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '16px' }}>Official Verification</div>
-                                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
-                                            <div style={{ background: 'white', padding: '16px', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
-                                                <div style={{ fontSize: '10px', color: '#94a3b8', textTransform: 'uppercase', marginBottom: '8px' }}><strong style={{ color: '#0f172a', fontWeight: '950' }}>HR APPROVAL</strong> (<strong style={{ color: '#0f172a', fontWeight: '950' }}>{String(selectedRequest.hr_name || '').toUpperCase()}</strong>)</div>
-                                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                    <span style={{ fontSize: '14px', fontWeight: '800', color: (selectedRequest.hr_status || '').toUpperCase() === 'APPROVED' ? '#16a34a' : (selectedRequest.hr_status || '').toUpperCase() === 'REJECTED' ? '#dc2626' : '#d97706' }}>
-                                                        {selectedRequest.hr_status ? (selectedRequest.hr_status.charAt(0).toUpperCase() + selectedRequest.hr_status.slice(1).toLowerCase()) : 'Pending'}
-                                                    </span>
-                                                </div>
-                                            </div>
-                                            <div style={{ background: 'white', padding: '16px', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
-                                                <div style={{ fontSize: '10px', color: '#94a3b8', textTransform: 'uppercase', marginBottom: '8px' }}><strong style={{ color: '#0f172a', fontWeight: '950' }}>PM APPROVAL</strong> (<strong style={{ color: '#0f172a', fontWeight: '950' }}>{String(selectedRequest.pm_name || '').toUpperCase()}</strong>)</div>
-                                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                    <span style={{ fontSize: '14px', fontWeight: '800', color: (selectedRequest.pm_status || '').toUpperCase() === 'APPROVED' ? '#16a34a' : (selectedRequest.pm_status || '').toUpperCase() === 'REJECTED' ? '#dc2626' : '#d97706' }}>
-                                                        {selectedRequest.pm_status ? (selectedRequest.pm_status.charAt(0).toUpperCase() + selectedRequest.pm_status.slice(1).toLowerCase()) : 'Pending'}
-                                                    </span>
-                                                </div>
-                                            </div>
+                                        <div style={{ fontSize: '11px', fontWeight: '900', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '16px' }}>
+                                            {needsTl ? 'Official Verification (3-Level Approval)' : 'Official Verification (PM → HR Approval)'}
                                         </div>
-                                        {(selectedRequest.reviewed_by_tl || selectedRequest.reporting_manager_remark) && (
-                                            <div style={{ marginTop: '16px', padding: '12px 16px', background: '#f0fdf4', borderRadius: '8px', border: '1px solid #bbf7d0', fontSize: '12px', fontWeight: '800', color: '#16a34a' }}>
-                                                ✓ Review completed by TL: "{selectedRequest.reviewed_by_tl || selectedRequest.reporting_manager_remark}"
+                                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '12px' }}>
+                                            {stages.map(stage => {
+                                                const stUp = String(stage.status || 'Pending').toUpperCase();
+                                                const stColor = stUp === 'APPROVED' ? '#16a34a' : stUp === 'REJECTED' ? '#dc2626' : stUp === 'NOT REQUIRED' ? '#64748b' : '#d97706';
+                                                return (
+                                                    <div key={stage.title} style={{ background: 'white', padding: '14px', borderRadius: '12px', border: '1px solid #e2e8f0' }}>
+                                                        <div style={{ fontSize: '10px', color: '#94a3b8', textTransform: 'uppercase', marginBottom: '6px' }}>
+                                                            <strong style={{ color: '#0f172a', fontWeight: '950' }}>{stage.title}</strong> ({String(stage.name || '').toUpperCase()})
+                                                        </div>
+                                                        <div style={{ fontSize: '14px', fontWeight: '800', color: stColor }}>
+                                                            {stUp === 'NOT REQUIRED' ? 'Not Required' : (stage.status ? (stage.status.charAt(0).toUpperCase() + stage.status.slice(1).toLowerCase()) : 'Pending')}
+                                                        </div>
+                                                        {stage.at && (
+                                                            <div style={{ fontSize: '10px', color: '#94a3b8', marginTop: '4px' }}>
+                                                                {formatIstDateTime(parseIstDbTimestamp(stage.at)).formatted || 'N/A'}
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                        {needsTl && (selectedRequest.reviewed_by_tl || selectedRequest.reporting_manager_remark) && (
+                                            <div style={{ marginTop: '14px', padding: '10px 14px', background: '#f8fafc', borderRadius: '8px', border: '1px solid #e2e8f0', fontSize: '12px', fontWeight: '700', color: '#334155' }}>
+                                                TL Remark: "{selectedRequest.reviewed_by_tl || selectedRequest.reporting_manager_remark}"
+                                            </div>
+                                        )}
+                                        {(['withdrawn', 'revoked'].includes(String(selectedRequest.overall_status || selectedRequest.status || '').toLowerCase())) && (
+                                            <div style={{ marginTop: '14px', padding: '12px 14px', background: '#f8fafc', borderRadius: '10px', border: '1.5px solid #cbd5e1', fontSize: '12px', color: '#334155' }}>
+                                                <div style={{ fontWeight: '900', color: '#0f172a', marginBottom: '4px' }}>
+                                                    {String(selectedRequest.overall_status || selectedRequest.status || '').toLowerCase() === 'withdrawn'
+                                                        ? `Withdrawn by ${selectedRequest.cancelled_by_name || selectedRequest.employee_name || 'Employee'}`
+                                                        : `Revoked${selectedRequest.cancelled_by_role ? ` by ${selectedRequest.cancelled_by_role}` : ''}${selectedRequest.cancelled_by_name ? ` (${selectedRequest.cancelled_by_name})` : ''}`}
+                                                </div>
+                                                {selectedRequest.cancellation_reason && <div>Reason: "{selectedRequest.cancellation_reason}"</div>}
+                                                {(selectedRequest.cancelled_at || selectedRequest.updated_at) && (
+                                                    <div style={{ fontSize: '11px', color: '#64748b', marginTop: '3px' }}>
+                                                        {formatIstDateTime(parseIstDbTimestamp(selectedRequest.cancelled_at || selectedRequest.updated_at)).formatted || 'N/A'}
+                                                    </div>
+                                                )}
                                             </div>
                                         )}
                                     </div>
+                                        );
+                                    })()}
                                 </div>
                             </div>
 
                             {/* Modal Footer (Buttons) */}
-                            <div style={{ padding: '24px 32px', background: '#f8fafc', borderTop: '1px solid #f1f5f9', display: 'flex', gap: '16px' }}>
+                            <div style={{ padding: '24px 32px', background: '#f8fafc', borderTop: '1px solid #f1f5f9', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
                                 <button
                                     onClick={() => handleReviewSubmit('Pending')}
                                     disabled={updating || isActionsDisabled}
@@ -1734,6 +2036,46 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
                                             }}
                                         >
                                             {isApproved ? '✓ APPROVED' : (noticePeriodSaved ? 'Saved ✓ Tap to Approve' : 'APPROVE')}
+                                        </button>
+                                    );
+                                })()}
+                                {(() => {
+                                    const overallLow = String(selectedRequest.overall_status || selectedRequest.status || '').trim().toLowerCase();
+                                    const tlLow = String(selectedRequest.tl_status || 'Pending').trim().toLowerCase();
+                                    const hrLow = String(selectedRequest.hr_status || 'Pending').trim().toLowerCase();
+                                    const selfId = String(cleanEmployeeId(user?.employee_id || user?.userId || user?.id || '')).trim();
+                                    const reqEmpId = String(cleanEmployeeId(selectedRequest.employee_id || selectedRequest.user_id || selectedRequest.emp_id || '')).trim();
+                                    const isSelfReq = Boolean(selfId && reqEmpId && selfId === reqEmpId);
+                                    const targetRoleLow = String(selectedRequest.employee_role || selectedRequest.role || '').toLowerCase();
+                                    const isTargetHr = targetRoleLow.includes('hr') || targetRoleLow.includes('human resource');
+                                    const empRmId = String(cleanEmployeeId(selectedRequest.reporting_manager_id ?? selectedRequest.reportingManagerId ?? selectedRequest.manager_id ?? '')).trim();
+                                    const rmPmId = String(cleanEmployeeId(selectedRequest.reporting_manager_pm_id ?? '')).trim();
+                                    const isDirectToSelfPm = Boolean(selfId && empRmId && empRmId === selfId);
+                                    const isTwoHopUnderSelfPm = Boolean(selfId && rmPmId && rmPmId === selfId);
+                                    const isInMyHierarchy = isDirectToSelfPm || isTwoHopUnderSelfPm;
+                                    const tlCompleted = isDirectToSelfPm || !requiresTlApproval(selectedRequest) || tlLow === 'not required' || tlLow === 'approved';
+                                    const canRevokePm = !isSelfReq && !isTargetHr && isInMyHierarchy && tlCompleted && overallLow === 'pending' && hrLow === 'pending';
+                                    if (!canRevokePm) return null;
+                                    return (
+                                        <button
+                                            type="button"
+                                            disabled={updating}
+                                            onClick={() => { setRevokeData({ id: selectedRequest.id, reason: '' }); setShowRevokeModal(true); }}
+                                            style={{
+                                                padding: '14px 16px',
+                                                borderRadius: '12px',
+                                                border: '1.5px solid #dc2626',
+                                                background: 'white',
+                                                color: '#dc2626',
+                                                fontWeight: '900',
+                                                fontSize: '11px',
+                                                textTransform: 'uppercase',
+                                                letterSpacing: '0.5px',
+                                                cursor: updating ? 'not-allowed' : 'pointer',
+                                                whiteSpace: 'nowrap'
+                                            }}
+                                        >
+                                            Revoke Resignation
                                         </button>
                                     );
                                 })()}
@@ -1951,6 +2293,54 @@ export default function ResignationUserScreen({ defaultTab = 'submit' }) {
             </AnimatePresence>
             <style>{`.animate-fade-in { animation: fadeIn 0.4s ease-out forwards; } @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }`}</style>
             
+            {showWithdrawModal && (
+                <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.5)', backdropFilter: 'blur(6px)', zIndex: 3000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+                    <motion.div initial={{ scale: 0.94, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ backgroundColor: 'white', borderRadius: '24px', padding: '32px', maxWidth: '440px', width: '100%', boxShadow: '0 25px 50px rgba(0,0,0,0.25)' }}>
+                        <h3 style={{ fontSize: '19px', fontWeight: '900', color: '#0f172a', margin: '0 0 8px' }}>Withdraw Resignation</h3>
+                        <p style={{ fontSize: '13px', color: '#64748b', fontWeight: '600', margin: '0 0 18px', lineHeight: '1.5' }}>
+                            Withdrawing cancels your pending resignation request.
+                        </p>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '900', color: '#64748b', textTransform: 'uppercase', marginBottom: '8px' }}>Reason for Withdrawal *</label>
+                        <textarea
+                            value={withdrawData.reason}
+                            onChange={e => setWithdrawData({ ...withdrawData, reason: e.target.value })}
+                            placeholder="Enter reason for withdrawing your resignation..."
+                            style={{ width: '100%', minHeight: '95px', padding: '12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '13px', fontWeight: '600', boxSizing: 'border-box', marginBottom: '20px', resize: 'none', outline: 'none' }}
+                        />
+                        <div style={{ display: 'flex', gap: '12px' }}>
+                            <button type="button" onClick={() => setShowWithdrawModal(false)} disabled={updating} style={{ flex: 1, padding: '12px', borderRadius: '12px', border: 'none', background: '#f1f5f9', color: '#64748b', fontWeight: '800', cursor: 'pointer' }}>Cancel</button>
+                            <button type="button" onClick={handleWithdrawOwn} disabled={updating || !withdrawData.reason.trim()} style={{ flex: 1.5, padding: '12px', borderRadius: '12px', border: 'none', background: '#dc2626', color: 'white', fontWeight: '800', cursor: (updating || !withdrawData.reason.trim()) ? 'not-allowed' : 'pointer', opacity: (updating || !withdrawData.reason.trim()) ? 0.6 : 1 }}>
+                                {updating ? 'Withdrawing...' : 'Confirm Withdraw'}
+                            </button>
+                        </div>
+                    </motion.div>
+                </div>
+            )}
+
+            {showRevokeModal && (
+                <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.5)', backdropFilter: 'blur(6px)', zIndex: 3000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+                    <motion.div initial={{ scale: 0.94, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ backgroundColor: 'white', borderRadius: '24px', padding: '32px', maxWidth: '440px', width: '100%', boxShadow: '0 25px 50px rgba(0,0,0,0.25)' }}>
+                        <h3 style={{ fontSize: '19px', fontWeight: '900', color: '#0f172a', margin: '0 0 8px' }}>Revoke Resignation</h3>
+                        <p style={{ fontSize: '13px', color: '#64748b', fontWeight: '600', margin: '0 0 18px', lineHeight: '1.5' }}>
+                            Revoking cancels this pending resignation request as Project Manager and preserves audit history.
+                        </p>
+                        <label style={{ display: 'block', fontSize: '11px', fontWeight: '900', color: '#64748b', textTransform: 'uppercase', marginBottom: '8px' }}>Reason for Revoking *</label>
+                        <textarea
+                            value={revokeData.reason}
+                            onChange={e => setRevokeData({ ...revokeData, reason: e.target.value })}
+                            placeholder="Enter reason for revoking this resignation..."
+                            style={{ width: '100%', minHeight: '95px', padding: '12px', borderRadius: '12px', border: '1.5px solid #cbd5e1', fontSize: '13px', fontWeight: '600', boxSizing: 'border-box', marginBottom: '20px', resize: 'none', outline: 'none' }}
+                        />
+                        <div style={{ display: 'flex', gap: '12px' }}>
+                            <button type="button" onClick={() => setShowRevokeModal(false)} disabled={updating} style={{ flex: 1, padding: '12px', borderRadius: '12px', border: 'none', background: '#f1f5f9', color: '#64748b', fontWeight: '800', cursor: 'pointer' }}>Cancel</button>
+                            <button type="button" onClick={handleRevokeRequest} disabled={updating || !revokeData.reason.trim()} style={{ flex: 1.5, padding: '12px', borderRadius: '12px', border: 'none', background: '#0f172a', color: 'white', fontWeight: '800', cursor: (updating || !revokeData.reason.trim()) ? 'not-allowed' : 'pointer', opacity: (updating || !revokeData.reason.trim()) ? 0.6 : 1 }}>
+                                {updating ? 'Revoking...' : 'Confirm Revoke'}
+                            </button>
+                        </div>
+                    </motion.div>
+                </div>
+            )}
+
             {alertModal && (
                 <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15, 23, 42, 0.4)', backdropFilter: 'blur(8px)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
                     <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} style={{ backgroundColor: 'white', borderRadius: '30px', padding: '40px', maxWidth: '400px', width: '100%', textAlign: 'center', boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)' }}>
