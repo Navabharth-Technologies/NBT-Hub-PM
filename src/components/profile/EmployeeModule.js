@@ -226,9 +226,9 @@ export default function EmployeeModule() {
       });
 
       if (res.ok) {
-        // Preserve existing employment status on both block and unblock
+        // Block keeps existing employment status; Unblock revokes resignation and restores Active
         const isBlocked = action === 'block' ? 1 : 0;
-        const newStatus = emp.status || 'Active';
+        const newStatus = action === 'unblock' ? 'Active' : (emp.status || 'Active');
         setEmployees(prev => prev.map(item => {
           const id = String(item.id || item.employee_id || item.EmpID || '').trim();
           if (id === empId) {
@@ -632,7 +632,8 @@ export default function EmployeeModule() {
                   </div>
                 </div>
 
-                {/* PM Access Controls for Active & Resigned Employees */}
+                {/* PM Access Controls for Resigned Employees */}
+                {activeTab === 'resigned' && (
                   <div
                     onClick={(e) => e.stopPropagation()}
                     style={{
@@ -713,6 +714,7 @@ export default function EmployeeModule() {
                       )}
                     </div>
                   </div>
+                )}
 
                 {isSelected && (
                   <div
