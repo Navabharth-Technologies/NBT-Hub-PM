@@ -632,8 +632,7 @@ export default function EmployeeModule() {
                   </div>
                 </div>
 
-                {/* PM Access Controls for Resigned Employees */}
-                {activeTab === 'resigned' && (
+                {/* PM Access Controls for Active & Resigned Employees */}
                   <div
                     onClick={(e) => e.stopPropagation()}
                     style={{
@@ -714,7 +713,6 @@ export default function EmployeeModule() {
                       )}
                     </div>
                   </div>
-                )}
 
                 {isSelected && (
                   <div
