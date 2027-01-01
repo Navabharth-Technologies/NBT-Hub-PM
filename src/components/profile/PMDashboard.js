@@ -191,16 +191,29 @@ export default function PMDashboard() {
           setHolidays(processedH);
         }
 
-        // Fetch Total Users from 'user' table (REQUIRED for Name Resolution)
-        const userRes = await fetch(API_ENDPOINTS.USERS, {
+        // Fetch Total Users (same source as Active Employees list) for count and Name Resolution
+        const userRes = await fetch(`${API_ENDPOINTS.USERS}?include_inactive=true`, {
           headers: { 'Authorization': `Bearer ${user.token}` }
         });
-        const rawUsers = userRes.ok ? await userRes.json() : [];
-        const filteredUsers = Array.isArray(rawUsers) ? rawUsers.filter(u => String(u.employee_id || u.id || u.empId || '').trim() !== '20250') : [];
+        const rawUsersPayload = userRes.ok ? await userRes.json() : [];
+        const rawUsers = Array.isArray(rawUsersPayload) ? rawUsersPayload : (rawUsersPayload?.data || []);
+        const uniqueUsersMap = new Map();
+        rawUsers.forEach(u => {
+          const uid = String(u.employee_id || u.id || u.empId || u.EmpID || '').trim();
+          if (!uid || uid === '20250' || uniqueUsersMap.has(uid)) return;
+          uniqueUsersMap.set(uid, u);
+        });
+        const filteredUsers = Array.from(uniqueUsersMap.values());
         const currentUsers = filterActiveEmployees(filteredUsers);
+        const activeEmploymentUsers = filteredUsers.filter(u => {
+          const s = String(u.status || '').toLowerCase().trim();
+          if (s === 'active') return true;
+          if (s === 'resigned' || s === 'inactive' || s === 'relieved' || s === 'terminated' || s === 'former') return false;
+          return true;
+        });
         if (userRes.ok) {
           setUsersList(currentUsers);
-          setEmployeesCount(currentUsers.length);
+          setEmployeesCount(activeEmploymentUsers.length);
         }
 
         // Redundancy-Safe Task Fetching: Combine multiple sources with strict 'id' deduplication
